@@ -198,6 +198,20 @@ a.paybtn[href^="sms:"]{background:var(--ink);color:var(--bg)}
 
 @media (max-width:420px){.stat{padding:9px 10px}.stat b{font-size:clamp(14px,4.2vw,17px)}.stat span{font-size:11px}.big{font-size:40px}.planedit{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:reduce){.bar i,.check .dot{transition:none}.toast{animation:none}}
+.fcmonth{font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;padding:14px 16px 4px!important}
+ul.list li.fcmonth::before{display:none}
+ul.list li.fcmonth+li::before{display:none}
+.fcrow.isdone b{color:var(--muted);text-decoration:line-through}
+.fctick{width:24px;height:24px;border-radius:50%;border:1.5px solid var(--faint);background:transparent;display:inline-grid;place-items:center;font-size:13px;font-weight:700;color:#fff;flex:none;cursor:pointer;padding:0}
+.fctick.on{background:var(--good);border-color:var(--good)}
+.fctick.blank{border-color:transparent;cursor:default}
+.fcedit{display:grid;gap:8px;align-items:center;padding-bottom:8px;border-bottom:.5px solid var(--line)}
+.fc-subs{grid-template-columns:2fr 1fr 58px auto}
+.fc-weekly{grid-template-columns:2fr 1fr auto}
+.fc-oneTime{grid-template-columns:1.35fr 1fr 1.1fr auto}
+.fc-oneTime [data-k=name]{grid-column:1/-1;order:-1}
+.fc-oneTime [data-k=goal]{grid-column:1/-2;order:10}
+.fcedit input,.fcedit select{min-height:38px;padding:7px 10px;font-size:16px}
 </style>
 </head>
 <body>
@@ -299,6 +313,41 @@ a.paybtn[href^="sms:"]{background:var(--ink);color:var(--bg)}
 
   <!-- BUDGET -->
   <section class="panel" id="tab-budget" hidden>
+    <div class="card" id="fcCard" hidden>
+      <div class="row between"><h2>Money calendar</h2><button class="ghost" id="fcToggle" type="button">Edit</button></div>
+      <div class="stats" id="fcStats"></div>
+      <div class="row">
+        <button class="ghost" id="fcIcs" type="button">Add to calendar</button>
+        <button class="ghost" id="fcBalToggle" type="button">Update balance</button>
+      </div>
+      <div id="fcBalBox" hidden>
+        <form class="add" id="fcBalForm">
+          <label class="f" for="fcBank">Bank balance<input id="fcBank" type="number" step="0.01" inputmode="decimal" required></label>
+          <label class="f" for="fcCash">Cash<input id="fcCash" type="number" step="0.01" min="0" inputmode="decimal"></label>
+          <button class="primary full" type="submit">Start from today</button>
+        </form>
+      </div>
+      <ul class="list" id="fcList"></ul>
+      <div class="row between"><div class="foot" id="fcAsOf" style="flex:1;min-width:180px"></div><button class="ghost" id="fcMore" type="button">Show everything</button></div>
+      <div id="fcEditor" hidden style="display:flex;flex-direction:column;gap:12px">
+        <div class="add" style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <label class="f" for="fcPay">Paycheck<input id="fcPay" type="number" step="0.01" min="0" inputmode="decimal"></label>
+          <label class="f" for="fcPayNext">Next payday (every 2 weeks)<input id="fcPayNext" type="date"></label>
+          <label class="f" for="fcUntil">Plan through<input id="fcUntil" type="date"></label>
+          <label class="f" for="fcUtil">Utility estimate (my share)<input id="fcUtil" type="number" step="0.01" min="0" inputmode="decimal"></label>
+        </div>
+        <div class="foot">House bills to include (your third)</div>
+        <div class="chips" id="fcHouse"></div>
+        <div class="row between"><div class="foot">Subscriptions (amount, day of month)</div><button class="ghost" type="button" data-fcadd="subs">Add</button></div>
+        <div id="fcSubs" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div class="row between"><div class="foot">Every Friday</div><button class="ghost" type="button" data-fcadd="weekly">Add</button></div>
+        <div id="fcWeekly" style="display:flex;flex-direction:column;gap:8px"></div>
+        <label class="f" for="fcSkip">Skip these Fridays (e.g. while traveling)<input id="fcSkip" type="text" placeholder="2027-03-26, 2027-04-02"></label>
+        <div class="row between"><div class="foot">One-time payments and savings transfers</div><button class="ghost" type="button" data-fcadd="oneTime">Add</button></div>
+        <div id="fcOne" style="display:flex;flex-direction:column;gap:8px"></div>
+        <button class="primary" type="button" id="fcSaveBtn">Save Calendar</button>
+      </div>
+    </div>
     <div class="card">
       <div class="row between">
         <h2>This month</h2>

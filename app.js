@@ -151,6 +151,7 @@ async function start() {
   try { if (!(await getDoc(meRef)).exists()) await setDoc(meRef, { venmo: "", phone: "" }); } catch (e) { console.error(e); }
   if (S.me === LENDER) await seedHouse();
   if (hasBudget()) await seedBudget();
+  if (isFcOwner()) await seedForecast();
 
   unsubs.push(onSnapshot(collection(db, "members"), s => { S.members = {}; s.forEach(d => S.members[d.id] = d.data()); render(); }, watchErr));
   unsubs.push(onSnapshot(query(collection(db, "bills"), orderBy("createdAt")), s => { S.bills = s.docs.map(d => ({ id: d.id, ...d.data() })); render(); }, watchErr));
@@ -559,8 +560,230 @@ $("loanForm").onsubmit = async e => {
   try { await setDoc(doc(db, "loan", "settings"), body); loanDirty = false; toast("Loan terms saved"); } catch (er) { fail(er); }
 };
 
+// ---------------- money calendar (BV only) ----------------
+// A dated list of every paycheck, bill, subscription, payment and savings transfer, with a running balance.
+// Stored in BV's private budget doc (budgets/bv → forecast). Only BV's account shows or builds it.
+const FC_OWNER = "bv";
+const isFcOwner = () => S.me === FC_OWNER;
+const FC_KINDS = { pay: "Payment", save: "Savings", note: "Note" };
+let fcEditing = false, fcDraft = null, fcAll = false;
+
+// The plan from BV's budget spreadsheet (Dec 2026 – Jun 2027). Used once, the first time BV opens the new version.
+function fcSeedPlan() {
+  const one = (date, name, amount, kind = "pay", goal = "") => ({ id: uid(), date, name, amount, kind, goal });
+  const japan = ["2026-12-04", "2026-12-18", "2027-01-01", "2027-01-15", "2027-01-29", "2027-02-12"].map(d => one(d, "Move to Japan fund", 500, "save", "Japan trip"));
+  const plan = ["2027-01-02", "2027-02-02", "2027-03-02", "2027-04-02", "2027-05-02", "2027-06-02"].map((d, i) => one(d, "Payment plan AutoPay", i === 5 ? 1003.13 : 1003.16));
+  return {
+    cash: 500, bank: 6246.77, asOf: "2026-12-03",
+    paycheck: { amount: 1929.01, next: "2026-12-04", every: 14 },
+    until: "2027-06-30",
+    houseBills: ["rent", "gas", "electric", "water"],
+    utilEstimate: 50,
+    subs: [
+      { id: uid(), name: "AMC A-List", amount: 21.39, day: 1 },
+      { id: uid(), name: "Adobe Suite", amount: 23.38, day: 5 },
+      { id: uid(), name: "Claude", amount: 20, day: 11 },
+      { id: uid(), name: "iCloud", amount: 0.99, day: 11 },
+      { id: uid(), name: "Gym membership", amount: 9.99, day: 13 },
+    ],
+    weeklyDay: 5,
+    weekly: [{ id: uid(), name: "Gas + dates", amount: 130 }, { id: uid(), name: "Fun money", amount: 60 }],
+    skipWeeks: ["2027-03-26", "2027-04-02"],
+    oneTime: [
+      one("2026-12-05", "Christmas gifts", 500),
+      one("2026-12-10", "Credit Card 2 – pay off in full (due Dec 15)", 757.88),
+      one("2026-12-18", "Credit Card 1 – pay in full (due Dec 20)", 2976.31),
+      one("2027-01-15", "Pay back friend (due Jan 20)", 1600.88),
+      one("2027-03-26", "Japan trip (Mar 26 – Apr 8)", 0, "note"),
+      ...plan, ...japan,
+    ],
+    done: {},
+  };
+}
+async function seedForecast() {
+  if (!isFcOwner()) return;
+  try {
+    const ref = doc(db, "budgets", FC_OWNER), snap = await getDoc(ref);
+    if (!snap.exists() || snap.data().forecast) return;
+    const goals = [...(snap.data().goals || [])];
+    if (!goals.some(g => /japan/i.test(g.name || ""))) goals.push({ id: uid(), name: "Japan trip", target: 3000, saved: 0 });
+    await updateDoc(ref, { forecast: fcSeedPlan(), goals });
+  } catch (e) { console.error(e); }
+}
+
+// BV's share of a house bill in a given month: the real amount once it's in, otherwise an estimate.
+function fcHouseShare(b, mk, F) {
+  const rec = S.months[b.id + "__" + mk] || {};
+  const a = amountFor(b, rec);
+  if (a != null) return { amount: r2(exactOf(a)), est: false, rec };
+  const past = Object.values(S.months).filter(r => r.billId === b.id && r.amount != null && r.month < mk).sort((x, y) => y.month.localeCompare(x.month))[0];
+  return { amount: past ? r2(exactOf(+past.amount)) : (+F.utilEstimate || 0), est: true, rec };
+}
+function fcDay(y, m, day) { const last = new Date(y, m, 0).getDate(); return iso(new Date(y, m - 1, Math.min(day, last))); }
+
+// Every dated item from the day after asOf through until, sorted, with running balances.
+function fcEvents(F) {
+  if (!F) return { list: [], start: 0 };
+  const start = r2((+F.cash || 0) + (+F.bank || 0)), from = F.asOf, to = F.until, out = [];
+  const add = (date, name, amount, cat, extra = {}) => { if (date > from && date <= to) out.push({ date, name, amount: r2(amount), cat, ...extra }); };
+  // paychecks
+  const P = F.paycheck || {};
+  if (P.amount && P.next && P.every) for (let d = parse(P.next); iso(d) <= to; d = new Date(d.getTime() + P.every * DAY)) add(iso(d), "Paycheck", +P.amount, "income");
+  // weekly allowance
+  const wk = (F.weekly || []).filter(w => +w.amount), skip = new Set(F.skipWeeks || []);
+  if (wk.length) { const d = parse(from); d.setDate(d.getDate() + 1); while (d.getDay() !== (F.weeklyDay ?? 5)) d.setDate(d.getDate() + 1);
+    for (; iso(d) <= to; d.setDate(d.getDate() + 7)) if (!skip.has(iso(d))) wk.forEach(w => add(iso(d), w.name, -w.amount, "weekly", { key: "w:" + w.id + ":" + iso(d) })); }
+  // monthly: subscriptions + house bills
+  const m0 = parse(from.slice(0, 7) + "-01"), mEnd = to.slice(0, 7);
+  const house = S.bills.filter(b => (F.houseBills || []).includes(b.id));
+  for (let m = new Date(m0); monthKey(m) <= mEnd; m.setMonth(m.getMonth() + 1)) {
+    const y = m.getFullYear(), mo = m.getMonth() + 1, mk = monthKey(m);
+    (F.subs || []).forEach(s => add(fcDay(y, mo, +s.day || 1), s.name, -(+s.amount || 0), "sub", { key: "s:" + s.id + ":" + mk }));
+    house.forEach(b => {
+      const sh = fcHouseShare(b, mk, F);
+      const due = sh.rec.dueDate && sh.rec.dueDate.slice(0, 7) === mk ? sh.rec.dueDate : fcDay(y, mo, b.dueDay || 15);
+      add(due, b.name + " (my share)", -sh.amount, "house", { est: sh.est, key: "h:" + b.id + ":" + mk });
+    });
+  }
+  (F.oneTime || []).forEach(o => add(o.date, o.name, o.kind === "note" ? 0 : -(+o.amount || 0), o.kind === "save" ? "save" : o.kind === "note" ? "note" : "pay", { key: "o:" + o.id, goal: o.goal }));
+  const rank = { income: 0 };
+  out.sort((a, b) => a.date.localeCompare(b.date) || (rank[a.cat] ?? 1) - (rank[b.cat] ?? 1));
+  let bal = start, saved = 0;
+  out.forEach(e => { bal = r2(bal + e.amount); if (e.cat === "save") saved = r2(saved - e.amount); e.bal = bal; e.saved = saved; });
+  return { list: out, start };
+}
+
+function renderForecast() {
+  const card = $("fcCard"); if (!card) return;
+  card.hidden = !isFcOwner(); if (!isFcOwner()) return;
+  const F = (S.budget || {}).forecast;
+  if (!F) { $("fcStats").innerHTML = ""; $("fcList").innerHTML = `<li class="empty">Setting up your calendar…</li>`; return; }
+  const { list, start } = fcEvents(F), t = iso(today());
+  const past = list.filter(e => e.date <= t), ahead = list.filter(e => e.date > t);
+  const now = past.length ? past[past.length - 1].bal : start;
+  const low = ahead.reduce((m, e) => e.bal < m.bal ? e : m, { bal: now, date: t });
+  const end = list.length ? list[list.length - 1].bal : start;
+  $("fcStats").innerHTML = `<div class="stat"><b>${money(now)}</b><span>Should have now</span></div>
+    <div class="stat"><b style="${low.bal < 0 ? "color:var(--bad)" : ""}">${money(low.bal)}</b><span>Lowest · ${esc(fmtDate(low.date))}</span></div>
+    <div class="stat"><b>${money(end)}</b><span>By ${esc(fmtDate(F.until, { month: "short", year: "numeric" }))}</span></div>`;
+  const horizon = iso(new Date(today().getTime() + 45 * DAY));
+  const shown = fcAll ? list : list.filter(e => e.date >= t && e.date <= horizon);
+  let lastM = "";
+  $("fcList").innerHTML = shown.length ? shown.map(e => {
+    const mk = e.date.slice(0, 7), head = mk !== lastM ? `<li class="fcmonth">${esc(monthLabel(mk))}</li>` : ""; lastM = mk;
+    const days = Math.round((parse(e.date) - today()) / DAY), soon = days >= 0 && days <= 3 && e.amount < 0;
+    const done = !!(F.done || {})[e.key];
+    const tick = e.key && e.amount < 0 ? `<button type="button" class="fctick ${done ? "on" : ""}" data-fcdone="${esc(e.key)}" aria-pressed="${done}" aria-label="Mark ${esc(e.name)} done">${done ? "✓" : ""}</button>` : `<span class="fctick blank"></span>`;
+    const tag = e.cat === "save" ? `<span class="pill">→ ${esc(e.goal || "savings")}</span>` : e.est ? `<span class="pill">estimate</span>` : "";
+    return head + `<li class="fcrow ${done ? "isdone" : ""}">${tick}<div class="grow"><div><b>${esc(e.name)}</b> ${tag}</div>
+      <div class="due ${soon ? "soon" : "later"}">${esc(fmtDate(e.date, { weekday: "short", month: "short", day: "numeric" }))}${days === 0 ? " · today" : days === 1 ? " · tomorrow" : ""}</div></div>
+      <div style="text-align:right"><span class="amt" style="${e.amount > 0 ? "color:var(--good-ink)" : ""}">${e.amount ? (e.amount > 0 ? "+" : "") + m2(e.amount) : ""}</span><div class="foot num">${m2(e.bal)}</div></div></li>`;
+  }).join("") : `<li class="empty">Nothing scheduled in the next few weeks.</li>`;
+  $("fcMore").textContent = fcAll ? "Show next 6 weeks" : "Show everything";
+  $("fcAsOf").textContent = `Starting from ${m2(start)} on ${fmtDate(F.asOf, { month: "short", day: "numeric", year: "numeric" })}. House bills use your third; utilities say "estimate" until the bill email comes in.`;
+  if (!fcEditing) $("fcEditor").hidden = true;
+}
+
+// ---- calendar file ----
+function icsEsc(s) { return String(s).replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\n/g, "\\n"); }
+function fcIcs(F) {
+  const { list } = fcEvents(F), t = iso(today()), byDay = new Map();
+  list.filter(e => e.date >= t && e.cat !== "weekly").forEach(e => { if (!byDay.has(e.date)) byDay.set(e.date, []); byDay.get(e.date).push(e); });
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z", D = s => s.replace(/-/g, "");
+  const next = s => { const d = parse(s); d.setDate(d.getDate() + 1); return D(iso(d)); };
+  const short = n => n.replace(/ \(.*\)$/, "").replace(/ – pay (off )?in full/, "");
+  const L = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Household Ledger//Money calendar//EN", "CALSCALE:GREGORIAN", "X-WR-CALNAME:Money calendar", "X-WR-TIMEZONE:America/Chicago"];
+  byDay.forEach((items, date) => {
+    const title = "💰 " + items.map(e => short(e.name)).join(" + ");
+    const desc = items.map(e => `• ${e.name}${e.amount ? ": " + (e.amount > 0 ? "+" : "−") + "$" + Math.abs(e.amount).toFixed(2) : ""}${e.est ? " (estimate)" : ""}`).join("\n") + `\nBalance after: $${items[items.length - 1].bal.toFixed(2)}`;
+    L.push("BEGIN:VEVENT", `UID:ledger-${D(date)}@household-ledger`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${D(date)}`, `DTEND;VALUE=DATE:${next(date)}`, `SUMMARY:${icsEsc(title)}`, `DESCRIPTION:${icsEsc(desc)}`, "TRANSP:TRANSPARENT");
+    if (items.some(e => e.amount < 0)) L.push("BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${icsEsc("Tomorrow: " + title)}`, "TRIGGER:-PT6H", "END:VALARM");
+    L.push("END:VEVENT");
+  });
+  const wk = (F.weekly || []).filter(w => +w.amount);
+  const fridays = [...new Set(list.filter(e => e.cat === "weekly" && e.date >= t).map(e => e.date))];
+  if (wk.length && fridays.length) {
+    const total = wk.reduce((s, w) => s + (+w.amount), 0);
+    const ex = (F.skipWeeks || []).filter(d => d >= fridays[0] && d <= fridays[fridays.length - 1]);
+    L.push("BEGIN:VEVENT", "UID:ledger-weekly@household-ledger", `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${D(fridays[0])}`, `DTEND;VALUE=DATE:${next(fridays[0])}`,
+      `RRULE:FREQ=WEEKLY;UNTIL=${D(fridays[fridays.length - 1])}`, ...(ex.length ? [`EXDATE;VALUE=DATE:${ex.map(D).join(",")}`] : []),
+      `SUMMARY:${icsEsc(`💵 Weekly allowance: $${r2(total)}`)}`, `DESCRIPTION:${icsEsc(wk.map(w => `• ${w.name}: $${(+w.amount).toFixed(2)}`).join("\n") + "\nWhen it's gone, wait until next week.")}`, "TRANSP:TRANSPARENT", "END:VEVENT");
+  }
+  L.push("END:VCALENDAR");
+  return L.join("\r\n") + "\r\n";
+}
+$("fcIcs").onclick = () => {
+  const F = (S.budget || {}).forecast; if (!F) return;
+  const blob = new Blob([fcIcs(F)], { type: "text/calendar" }), a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "money-calendar.ics"; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  toast("Calendar file downloaded. Open it to add the dates.");
+};
+$("fcMore").onclick = () => { fcAll = !fcAll; renderForecast(); };
+const fcSave = async F => { try { await updateDoc(budgetRef(), { forecast: F }); } catch (er) { fail(er); } };
+$("fcList").addEventListener("click", e => {
+  const b = e.target.closest("[data-fcdone]"); if (!b) return;
+  const F = { ...(S.budget || {}).forecast }; F.done = { ...(F.done || {}) };
+  if (F.done[b.dataset.fcdone]) delete F.done[b.dataset.fcdone]; else F.done[b.dataset.fcdone] = true;
+  fcSave(F);
+});
+$("fcBalForm").onsubmit = async e => {
+  e.preventDefault();
+  const F = { ...(S.budget || {}).forecast, cash: r2(+$("fcCash").value || 0), bank: r2(+$("fcBank").value || 0), asOf: iso(today()) };
+  await fcSave(F); $("fcBalBox").hidden = true; toast("Balance updated. The calendar now starts from today.");
+};
+$("fcBalToggle").onclick = () => {
+  const F = (S.budget || {}).forecast || {}, box = $("fcBalBox"); box.hidden = !box.hidden;
+  if (!box.hidden) { $("fcCash").value = F.cash ?? ""; $("fcBank").value = F.bank ?? ""; $("fcBank").focus(); }
+};
+
+// ---- editor ----
+function fcDrawEditor() {
+  const F = fcDraft, row = (list, i, cells) => `<div class="fcedit fc-${list}" data-list="${list}" data-i="${i}">${cells}<button type="button" class="x" data-fcrm="${list}" data-i="${i}" aria-label="Remove">×</button></div>`;
+  const inp = (k, v, type, ph, extra = "") => `<input data-k="${k}" type="${type}" value="${esc(v ?? "")}" placeholder="${ph}" aria-label="${ph}" ${extra}>`;
+  $("fcSubs").innerHTML = F.subs.map((s, i) => row("subs", i, inp("name", s.name, "text", "Name") + inp("amount", s.amount, "number", "Amount", 'step="0.01" min="0" inputmode="decimal"') + inp("day", s.day, "number", "Day", 'min="1" max="31"'))).join("") || `<div class="foot">None yet.</div>`;
+  $("fcWeekly").innerHTML = F.weekly.map((w, i) => row("weekly", i, inp("name", w.name, "text", "Name") + inp("amount", w.amount, "number", "Amount", 'step="0.01" min="0" inputmode="decimal"'))).join("") || `<div class="foot">None yet.</div>`;
+  const kinds = o => `<select data-k="kind" aria-label="Type">${Object.entries(FC_KINDS).map(([k, l]) => `<option value="${k}" ${o.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  const goals = (S.budget || {}).goals || [];
+  $("fcOne").innerHTML = [...F.oneTime].map((o, i) => ({ o, i })).sort((a, b) => a.o.date.localeCompare(b.o.date)).map(({ o, i }) =>
+    row("oneTime", i, inp("date", o.date, "date", "Date") + inp("name", o.name, "text", "What") + inp("amount", o.amount, "number", "Amount", 'step="0.01" min="0" inputmode="decimal"') + kinds(o)
+      + (o.kind === "save" ? `<select data-k="goal" aria-label="Goal">${goals.map(g => `<option ${g.name === o.goal ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>` : ""))).join("") || `<div class="foot">None yet.</div>`;
+  $("fcHouse").innerHTML = S.bills.map(b => `<button type="button" class="check ${F.houseBills.includes(b.id) ? "on" : ""}" data-fchouse="${esc(b.id)}" aria-pressed="${F.houseBills.includes(b.id)}"><span class="dot">${F.houseBills.includes(b.id) ? "✓" : ""}</span>${esc(b.name)}</button>`).join("");
+  $("fcPay").value = F.paycheck.amount; $("fcPayNext").value = F.paycheck.next; $("fcUntil").value = F.until;
+  $("fcUtil").value = F.utilEstimate; $("fcSkip").value = (F.skipWeeks || []).join(", ");
+}
+$("fcToggle").onclick = () => {
+  fcEditing = !fcEditing;
+  if (fcEditing) { fcDraft = JSON.parse(JSON.stringify((S.budget || {}).forecast || fcSeedPlan())); fcDrawEditor(); }
+  $("fcEditor").hidden = !fcEditing; $("fcToggle").textContent = fcEditing ? "Cancel" : "Edit";
+};
+$("fcEditor").addEventListener("input", e => {
+  const r = e.target.closest(".fcedit"), k = e.target.dataset.k; if (!r || !k) return;
+  const it = fcDraft[r.dataset.list][+r.dataset.i];
+  it[k] = (k === "amount" || k === "day") ? +e.target.value : e.target.value;
+  if (k === "kind") { if (it.kind === "save" && !it.goal) it.goal = (((S.budget || {}).goals || [])[0] || {}).name || ""; fcDrawEditor(); }
+});
+$("fcEditor").addEventListener("click", e => {
+  const rm = e.target.closest("[data-fcrm]"); if (rm) { fcDraft[rm.dataset.fcrm].splice(+rm.dataset.i, 1); return fcDrawEditor(); }
+  const h = e.target.closest("[data-fchouse]"); if (h) { const id = h.dataset.fchouse, L = fcDraft.houseBills; fcDraft.houseBills = L.includes(id) ? L.filter(x => x !== id) : [...L, id]; return fcDrawEditor(); }
+  const ad = e.target.closest("[data-fcadd]"); if (!ad) return;
+  const k = ad.dataset.fcadd;
+  if (k === "subs") fcDraft.subs.push({ id: uid(), name: "", amount: 0, day: 1 });
+  if (k === "weekly") fcDraft.weekly.push({ id: uid(), name: "", amount: 0 });
+  if (k === "oneTime") fcDraft.oneTime.push({ id: uid(), date: iso(today()), name: "", amount: 0, kind: "pay", goal: "" });
+  fcDrawEditor();
+});
+$("fcSaveBtn").onclick = async () => {
+  const F = fcDraft;
+  F.paycheck = { ...F.paycheck, amount: r2(+$("fcPay").value || 0), next: $("fcPayNext").value || F.paycheck.next };
+  F.until = $("fcUntil").value || F.until; F.utilEstimate = r2(+$("fcUtil").value || 0);
+  F.skipWeeks = $("fcSkip").value.split(/[,\s]+/).map(s => s.trim()).filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s));
+  F.subs = F.subs.filter(s => s.name.trim()); F.weekly = F.weekly.filter(w => w.name.trim()); F.oneTime = F.oneTime.filter(o => o.name.trim() && o.date);
+  await fcSave(F); fcEditing = false; $("fcToggle").textContent = "Edit"; toast("Calendar saved"); render();
+};
+
 // ---------------- render ----------------
 function render() {
   if (!S.me) return;
-  renderBills(); renderLoan(); renderBudget(); renderSettings();
+  renderBills(); renderLoan(); renderBudget(); renderForecast(); renderSettings();
 }
